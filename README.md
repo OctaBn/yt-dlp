@@ -285,6 +285,18 @@ After installing these, simply run `make`.
 
 You can also run `make yt-dlp` instead to compile only the binary without updating any of the additional files. (The build tools marked with **\*** are not needed for this)
 
+### Android worker build for this fork
+
+Vista and Cadence run yt-dlp from a Python archive. To reduce startup time, precompile the modules used when the worker starts and loads YouTube. Use the same CPython minor version as the app. For CPython 3.12, run these commands from a clean checkout with the UNIX build tools above and pip available.
+
+```sh
+make lazy-extractors PYTHON=python3.12
+make yt-dlp-extra PYTHON=python3.12
+python3.12 devscripts/make_android.py yt-dlp dist/yt-dlp-android-cp312.pyz
+```
+
+The archive keeps all source files so a different Python version can fall back to source. This step leaves the original `yt-dlp` archive intact. It does not change either app's update source.
+
 ### Related scripts
 
 * **`devscripts/install_deps.py`** - Install dependencies for yt-dlp.

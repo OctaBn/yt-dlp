@@ -3254,10 +3254,6 @@ class YoutubeDL:
             info_copy['urls'] = '\n'.join(f['url'] + f.get('play_path', '') for f in info_dict['requested_formats'])
         elif info_dict.get('url'):
             info_copy['urls'] = info_dict['url'] + info_dict.get('play_path', '')
-        info_copy['formats_table'] = self.render_formats_table(info_dict)
-        info_copy['thumbnails_table'] = self.render_thumbnails_table(info_dict)
-        info_copy['subtitles_table'] = self.render_subtitles_table(info_dict.get('id'), info_dict.get('subtitles'))
-        info_copy['automatic_captions_table'] = self.render_subtitles_table(info_dict.get('id'), info_dict.get('automatic_captions'))
 
         def format_tmpl(tmpl):
             mobj = re.fullmatch(r'([\w.:,]|-\d|(?P<dict>{([\w.:,]|-\d)+}))+=?', tmpl)
@@ -3271,8 +3267,23 @@ class YoutubeDL:
                 tmpl, fmt = tmpl[:-1], '{0} = %({0})#j'
             return '\n'.join(map(fmt.format, [tmpl] if mobj.group('dict') else tmpl.split(',')))
 
+        # Most stages print nothing. Simple field selections also don't need
+        # display tables. Keep them for general templates, including %()j.
+        tables_rendered = False
+
+        def evaluate(tmpl):
+            nonlocal tables_rendered
+            if not tables_rendered and (
+                    '_table' in tmpl or not re.fullmatch(r'%\((?:\w+|\.\{\w+(?:,\w+)*\})\)#?[js]', tmpl)):
+                info_copy['formats_table'] = self.render_formats_table(info_dict)
+                info_copy['thumbnails_table'] = self.render_thumbnails_table(info_dict)
+                info_copy['subtitles_table'] = self.render_subtitles_table(info_dict.get('id'), info_dict.get('subtitles'))
+                info_copy['automatic_captions_table'] = self.render_subtitles_table(info_dict.get('id'), info_dict.get('automatic_captions'))
+                tables_rendered = True
+            return self.evaluate_outtmpl(tmpl, info_copy)
+
         for tmpl in self.params['forceprint'].get(key, []):
-            self.to_stdout(self.evaluate_outtmpl(format_tmpl(tmpl), info_copy))
+            self.to_stdout(evaluate(format_tmpl(tmpl)))
 
         for tmpl, file_tmpl in self.params['print_to_file'].get(key, []):
             filename = self.prepare_filename(info_dict, outtmpl=file_tmpl)
@@ -3280,7 +3291,7 @@ class YoutubeDL:
             self.to_screen(f'[info] Writing {tmpl!r} to: {filename}')
             if self._ensure_dir_exists(filename):
                 with open(filename, 'a', encoding='utf-8', newline='') as f:
-                    f.write(self.evaluate_outtmpl(tmpl, info_copy) + os.linesep)
+                    f.write(evaluate(tmpl) + os.linesep)
 
         return info_copy
 

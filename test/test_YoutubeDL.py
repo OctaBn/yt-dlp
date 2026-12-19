@@ -4,7 +4,7 @@
 import os
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -567,6 +567,52 @@ class TestFormatSelection(unittest.TestCase):
 
 
 class TestYoutubeDL(unittest.TestCase):
+    def test_forceprint_skips_unused_tables(self):
+        info = _make_result([{'url': TEST_URL, 'format_id': 'mp4'}], url=TEST_URL, duration=60)
+        ydl = YDL({'forceprint': {'video': [
+            '%(.{formats,http_headers,duration,chapters,is_live})j',
+            '%(.{url,http_headers,ext,filesize})j',
+        ]}})
+        with (
+            patch.object(ydl, 'to_stdout') as output,
+            patch.object(ydl, 'render_formats_table') as formats,
+            patch.object(ydl, 'render_thumbnails_table') as thumbnails,
+            patch.object(ydl, 'render_subtitles_table') as subtitles,
+        ):
+            ydl._forceprint('pre_process', info)
+            output.assert_not_called()
+            ydl._forceprint('video', info)
+            formats.assert_not_called()
+            thumbnails.assert_not_called()
+            subtitles.assert_not_called()
+            self.assertEqual([json.loads(call.args[0]) for call in output.call_args_list], [
+                {'formats': info['formats'], 'duration': 60}, {'url': TEST_URL}])
+
+    def test_forceprint_preserves_tables(self):
+        info = _make_result([{'url': TEST_URL, 'format_id': 'mp4'}])
+        ydl = YDL({'forceprint': {'video': [
+            'id', 'formats_table', '%(.{formats_table})j', '%(missing,formats_table)s', '%()j',
+        ]}})
+        with (
+            patch.object(ydl, 'to_stdout') as output,
+            patch.object(ydl, 'render_formats_table', return_value='table') as render,
+        ):
+            ydl._forceprint('video', info)
+            render.assert_called_once_with(info)
+            values = [call.args[0] for call in output.call_args_list]
+            self.assertEqual(values[:2], [info['id'], 'table'])
+            self.assertEqual(json.loads(values[2]), {'formats_table': 'table'})
+            self.assertEqual(values[3], 'table')
+            self.assertEqual(json.loads(values[4])['formats_table'], 'table')
+
+    def test_forceprint_table_to_file(self):
+        ydl = YDL({'print_to_file': {'after_filter': [('subtitles_table', 'subs.txt')]}})
+        info = _make_result([], subtitles={'en': [{'ext': 'vtt'}]})
+        with patch('builtins.open', mock_open()) as output:
+            ydl._forceprint('after_filter', info)
+            table = ydl.render_subtitles_table(info['id'], info['subtitles'])
+            output().write.assert_called_once_with(table + os.linesep)
+
     def test_subtitles(self):
         def s_formats(lang, autocaption=False):
             return [{

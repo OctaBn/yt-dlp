@@ -83,6 +83,7 @@ from yt_dlp.utils import (
     multipart_encode,
     ohdave_rsa_encrypt,
     orderedSet,
+    orderedSet_from_options,
     parse_age_limit,
     parse_bitrate,
     parse_codecs,
@@ -393,6 +394,22 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(orderedSet([1]), [1])
         # keep the list ordered
         self.assertEqual(orderedSet([135, 1, 1, 1]), [135, 1])
+
+    def test_ordered_set_from_options(self):
+        aliases = {
+            'all': ['one', 'two', 'three', 'four'],
+            'default': ['three', 'one', 'two', 'one'],
+            'custom': ['default', '-one', 'four'],
+        }
+        self.assertEqual(orderedSet_from_options(
+            ['custom', 'one', '-three', 'three'], aliases, start=['two', 'two']),
+            ['two', 'four', 'one', 'three'])
+        self.assertEqual(orderedSet_from_options(
+            ['T.*', 'all', '-default', 't.*'], aliases, use_regex=True),
+            ['four', 'two', 'three'])
+        self.assertEqual(orderedSet_from_options(['all', '-all'], aliases), [])
+        with self.assertRaises(ValueError):
+            orderedSet_from_options(['missing'], aliases)
 
     def test_unescape_html(self):
         self.assertEqual(unescapeHTML('%20;'), '%20;')
