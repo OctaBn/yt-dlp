@@ -7,23 +7,9 @@ Please make sure you've **read this document in full before submitting a report.
 **Do not open a public issue for a security vulnerability.**
 Likewise, do not open a public pull request for a security-related patch.
 
-We encourage you to use
+For vulnerabilities that also affect upstream yt-dlp, follow [its reporting guidelines](https://github.com/yt-dlp/yt-dlp/blob/master/SECURITY.md) and use
 [GitHub's private vulnerability reporting](https://github.com/yt-dlp/yt-dlp/security/advisories/new).
-Or, if you don't have a GitHub account, you can email the report to `maintainers@yt-dlp.org`.
-
-## AI / LLM Policy
-
-The yt-dlp project has a strict
-["No AI / No LLM" policy](https://github.com/yt-dlp/yt-dlp/blob/master/CONTRIBUTING.md#no-ai--no-llm-policy)
-for its contributors. However, an exception is made for the discovery of security vulnerabilities
-aided by LLMs or other AI tools. If you've found a security issue in yt-dlp,
-we'd like you to tell us about it, regardless of how you found it.
-
-We do **not** want reports coming directly from an LLM agent.
-An acceptable security report has been validated and proofread by a human.
-You, the human, must understand the vulnerability well enough to explain it in your own words.
-(Ideally, the report would be fully written by a human.)
-If the human responsible for the report can't answer questions about it, we may have to reject it.
+Alternatively, email the upstream maintainers at `maintainers@yt-dlp.org`.
 
 ## Supported Versions
 
@@ -95,18 +81,10 @@ then we will reject the report by replying with a link to the
 ["Scope & Threat Model"](https://github.com/yt-dlp/yt-dlp/blob/master/SECURITY.md#scope--threat-model)
 section of this security policy document.
 
-If the report appears to have been fully written by an LLM but is reporting a valid
-vulnerability, we may ask the reporter to rewrite some or all of it in their own words.
-If the reporter refuses or is unable to comply, then we may reject the report.
-
 If a reporter submits an overabundance of bogus reports that violate our threat model
 or otherwise cannot be validated, then we may block said reporter from the yt-dlp organization.
 
-Sometimes we receive duplicate vulnerability reports. Duplicate reports that appear to be
-fully written by an LLM may be ignored until the original security advisory is published.
-If evidence of human effort can be seen in your duplicate report, we may credit you as a reporter
-on the original security advisory. If a duplicate report is written more clearly and accurately
-than the original we received, we may choose instead to publish the report received later.
+When multiple reports describe the same vulnerability, we may credit additional reporters or use the clearest report for the advisory.
 
 After accepting the report as a GitHub security advisory (or converting an email to one),
 we may adjust the CVSS score and edit the details of the advisory as necessary.

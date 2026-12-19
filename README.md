@@ -1,16 +1,19 @@
 <!-- MANPAGE: BEGIN EXCLUDED SECTION -->
-<div align="center">
 
-[![YT-DLP](https://raw.githubusercontent.com/yt-dlp/yt-dlp/master/.github/banner.svg)](#readme)
+# yt-dlp for Vista and Cadence
 
-[![Release version](https://img.shields.io/github/v/release/yt-dlp/yt-dlp?color=brightgreen&label=Latest&style=for-the-badge)](#installation "Installation")
-[![Python Version](https://img.shields.io/python/required-version-toml?tomlFilePath=https%3A%2F%2Fraw.githubusercontent.com%2Fyt-dlp%2Fyt-dlp%2Frefs%2Fheads%2Fmaster%2Fpyproject.toml&style=for-the-badge)](https://github.com/yt-dlp/yt-dlp/blob/master/pyproject.toml "Python Version")
-[![PyPI](https://img.shields.io/badge/-PyPI-blue.svg?logo=pypi&labelColor=555555&style=for-the-badge)](https://pypi.org/project/yt-dlp "PyPI")
-[![Discord](https://img.shields.io/badge/Discord-%235865F2.svg?&logo=discord&logoColor=white&style=for-the-badge)](https://discord.gg/H5MNcFW63r "Discord")
-[![License: Unlicense](https://img.shields.io/badge/-Unlicense-red.svg?style=for-the-badge)](LICENSE "License")
-[![Commits](https://img.shields.io/github/commit-activity/m/yt-dlp/yt-dlp?label=commits&style=for-the-badge)](https://github.com/yt-dlp/yt-dlp/commits "Commit History")
+[OctaBn](https://github.com/OctaBn) maintains this **unofficial fork of [yt-dlp](https://github.com/yt-dlp/yt-dlp)** to reduce playback startup time on Android for [Vista](https://github.com/OctaBn/Vista-app) (video) and [Cadence](https://github.com/OctaBn/Cadence-app) (music).
 
-</div>
+The [Android branch](https://github.com/OctaBn/yt-dlp/tree/codex/android-startup) precompiles the Python modules used at startup, speeds up extractor selection, and skips building tables the apps never display. The apps warm up the worker in the background, reuse valid stream URLs, and prepare the next item in the queue.
+
+- [Build the Android worker](https://github.com/OctaBn/yt-dlp/blob/codex/android-startup/README.md#android-worker-build-for-this-fork)
+- For playback issues specific to an app, use the [Vista](https://github.com/OctaBn/Vista-app) or [Cadence](https://github.com/OctaBn/Cadence-app) repository.
+- [License](LICENSE)
+
+## Upstream yt-dlp documentation
+
+The installation instructions, release downloads, and update channels below refer to the original yt-dlp project. Its maintainers do not maintain or endorse this fork.
+
 <!-- MANPAGE: END EXCLUDED SECTION -->
 
 yt-dlp is a feature-rich command-line audio/video downloader with support for [thousands of sites](supportedsites.md). The project is a fork of [youtube-dl](https://github.com/ytdl-org/youtube-dl) based on the now inactive [youtube-dlc](https://github.com/blackjack4494/yt-dlc).
