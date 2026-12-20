@@ -66,3 +66,26 @@ class TestAndroidBuild(unittest.TestCase):
         with self.assertRaises(py_compile.PyCompileError):
             build(self.source, self.output)
         self.assertEqual(self.output.read_bytes(), previous)
+
+    def test_youtube_only_strips_other_extractors_and_preserves_shebang(self):
+        with zipfile.ZipFile(self.source, 'a') as bundle:
+            bundle.writestr('yt_dlp/extractor/__init__.py', '')
+            bundle.writestr('yt_dlp/extractor/generic.py', 'class GenericIE: pass\n')
+            bundle.writestr('yt_dlp/extractor/commonprotocols.py', '')
+            bundle.writestr('yt_dlp/extractor/youtube/__init__.py', 'class YoutubeIE: pass\n')
+            bundle.writestr('yt_dlp/extractor/vimeo.py', 'class VimeoIE: pass\n')
+        build(self.source, self.output, youtube_only=True)
+        self.assertTrue(self.output.read_bytes().startswith(b'#!/usr/bin/env python3\n'))
+        with zipfile.ZipFile(self.output) as bundle:
+            names = set(bundle.namelist())
+            self.assertIn('yt_dlp/__init__.pyc', names)
+            self.assertIn('yt_dlp/extractor/youtube/_video.pyc', names)
+            self.assertIn('yt_dlp/extractor/generic.pyc', names)
+            self.assertIn('yt_dlp/extractor/commonprotocols.pyc', names)
+            self.assertIn('yt_dlp/extractor/_extractors.py', names)
+            self.assertIn('yt_dlp/extractor/_extractors.pyc', names)
+            self.assertNotIn('yt_dlp/extractor/lazy_extractors.py', names)
+            self.assertNotIn('yt_dlp/extractor/lazy_extractors.pyc', names)
+            self.assertNotIn('yt_dlp/extractor/other.py', names)
+            self.assertNotIn('yt_dlp/extractor/vimeo.py', names)
+            self.assertEqual(bundle.read('resource.txt'), b'untouched')

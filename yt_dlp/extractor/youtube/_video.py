@@ -2332,8 +2332,7 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
             self.report_warning(error_msg)
             return None
 
-        # TODO: Pass `use_disk_cache=True` when preprocessed player JS cache is solved
-        if sts := self._load_player_data_from_cache('sts', player_url):
+        if sts := self._load_player_data_from_cache('sts', player_url, use_disk_cache=True):
             return sts
 
         if code := self._load_player(video_id, player_url, fatal=fatal):
@@ -2347,8 +2346,7 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                         f'Unknown STS suffix "{sts_suffix}" detected ({sts})\n'
                         f'        player = {urllib.parse.urlparse(player_url).path}',
                         video_id=video_id, only_once=True)
-                # TODO: Pass `use_disk_cache=True` when preprocessed player JS cache is solved
-                self._store_player_data_to_cache(sts, 'sts', player_url)
+                self._store_player_data_to_cache(sts, 'sts', player_url, use_disk_cache=True)
 
         return sts
 
@@ -3775,6 +3773,8 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
             needs_live_processing = self._needs_live_processing(live_status)
 
             skip_manifests = set(self._configuration_arg('skip'))
+            if 'vod_hls' in skip_manifests and live_status not in ('is_live', 'post_live'):
+                skip_manifests.add('hls')
             if needs_live_processing and skip_bad_formats:
                 skip_manifests.add('hls')
 

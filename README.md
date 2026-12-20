@@ -4,7 +4,7 @@
 
 [OctaBn](https://github.com/OctaBn) maintains this **unofficial fork of [yt-dlp](https://github.com/yt-dlp/yt-dlp)** to reduce playback startup time on Android for [Vista](https://github.com/OctaBn/Vista-app) (video) and [Cadence](https://github.com/OctaBn/Cadence-app) (music).
 
-The [Android branch](https://github.com/OctaBn/yt-dlp/tree/codex/android-startup) precompiles the Python modules used at startup, speeds up extractor selection, and skips building tables the apps never display. The apps warm up the worker in the background, reuse valid stream URLs, and prepare the next item in the queue.
+The [Android branch](https://github.com/OctaBn/yt-dlp/tree/codex/android-startup) precompiles startup modules (with an optional `--youtube-only` bundle), keeps QuickJS warm in memory with the compiled YouTube player, caches prepared players and static client configs, persists signature timestamps, speeds up extractor selection, and skips building tables the apps never display. The apps warm up the worker in the background, reuse valid stream URLs, and prepare the next item in the queue.
 
 - [Build the Android worker](https://github.com/OctaBn/yt-dlp/blob/codex/android-startup/README.md#android-worker-build-for-this-fork)
 - For playback issues specific to an app, use the [Vista](https://github.com/OctaBn/Vista-app) or [Cadence](https://github.com/OctaBn/Cadence-app) repository.
@@ -296,6 +296,8 @@ Vista and Cadence run yt-dlp from a Python archive. To reduce startup time, prec
 make lazy-extractors PYTHON=python3.12
 make yt-dlp-extra PYTHON=python3.12
 python3.12 devscripts/make_android.py yt-dlp dist/yt-dlp-android-cp312.pyz
+# Or strip non-YouTube extractors for a smaller Vista/Cadence bundle:
+python3.12 devscripts/make_android.py --youtube-only yt-dlp dist/yt-dlp-android-yt-cp312.pyz
 ```
 
 The archive keeps all source files so a different Python version can fall back to source. This step leaves the original `yt-dlp` archive intact. It does not change either app's update source.

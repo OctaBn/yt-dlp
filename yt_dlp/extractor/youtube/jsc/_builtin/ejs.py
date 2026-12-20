@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import enum
 import functools
 import hashlib
 import json
+import os
+import threading
+import time
+import urllib.parse
 
 from yt_dlp.dependencies import yt_dlp_ejs as _has_ejs
 from yt_dlp.extractor.youtube.jsc._builtin import vendor
@@ -34,6 +39,65 @@ if TYPE_CHECKING:
     from yt_dlp.extractor.youtube.jsc.provider import JsChallengeRequest
 
 _EJS_WIKI_URL = 'https://github.com/yt-dlp/yt-dlp/wiki/EJS'
+
+_PLAYER_CACHE_PREFIX = urllib.parse.quote('player:', safe='').replace('%', ',')
+_MAX_MEM_PLAYERS = 2
+_MEM_CACHE_LOCK = threading.Lock()
+_PREPROCESSED_MEM_CACHE: collections.OrderedDict[tuple[str | None, str], str] = collections.OrderedDict()
+_PREP_LOCKS_GUARD = threading.Lock()
+_PREP_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_prep_lock(player_url: str) -> threading.Lock:
+    with _PREP_LOCKS_GUARD:
+        lock = _PREP_LOCKS.get(player_url)
+        if lock is None:
+            if len(_PREP_LOCKS) >= 32:
+                for key, existing in list(_PREP_LOCKS.items()):
+                    if not existing.locked():
+                        _PREP_LOCKS.pop(key, None)
+            lock = threading.Lock()
+            _PREP_LOCKS[player_url] = lock
+        return lock
+
+_PREPROCESSED_RUNNER_JS = '''\
+if (typeof structuredClone !== "function") {
+  function structuredClone(x) { return JSON.parse(JSON.stringify(x)); }
+}
+function _runPreprocessed(input) {
+  const solvers = { n: null, sig: null };
+  try {
+    Function("_result", input.preprocessed_player)(solvers);
+  } catch (error) {
+    return {
+      type: "error",
+      error: error instanceof Error ? `${error.message}\\n${error.stack}` : `${error}`,
+    };
+  }
+  const responses = input.requests.map((req) => {
+    if (req.type !== "n" && req.type !== "sig") {
+      return { type: "error", error: `Unknown request type: ${req.type}` };
+    }
+    const solver = solvers[req.type];
+    if (!solver) {
+      return { type: "error", error: `Failed to extract ${req.type} function` };
+    }
+    try {
+      const data = {};
+      for (const challenge of req.challenges) {
+        data[challenge] = solver(challenge);
+      }
+      return { type: "result", data };
+    } catch (error) {
+      return {
+        type: "error",
+        error: error instanceof Error ? `${error.message}\\n${error.stack}` : `${error}`,
+      };
+    }
+  });
+  return { type: "result", responses };
+}
+'''
 
 
 class ScriptType(enum.Enum):
@@ -103,8 +167,10 @@ class EJSBaseJCP(JsChallengeProvider):
         ScriptType.CORE: 'yt.solver.core.min.js',
     }
 
-    # currently disabled as files are large and we do not support rotation
-    _ENABLE_PREPROCESSED_PLAYER_CACHE = False
+    # Enabled in this fork with bounded in-memory caching and automatic disk rotation.
+    _ENABLE_PREPROCESSED_PLAYER_CACHE = True
+    _MAX_CACHED_PLAYERS = 4
+    _PLAYER_CACHE_MAX_AGE = 14 * 24 * 60 * 60
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -145,53 +211,190 @@ class EJSBaseJCP(JsChallengeProvider):
         """To be implemented by subclasses"""
         raise NotImplementedError
 
+    def _has_loaded_player(self, player_url: str, /) -> bool:
+        return False
+
+    def _reset_loaded_player(self, /) -> None:
+        pass
+
+    def _solve_preprocessed(
+        self, player_url: str, player: str | None, requests: list[JsChallengeRequest], /,
+    ) -> dict | None:
+        return None
+
+    def _preprocessed_cache_enabled(self, /) -> bool:
+        return (
+            bool(self._ENABLE_PREPROCESSED_PLAYER_CACHE)
+            and self.ejs_setting('preprocessed_player_cache', ['true'])[0] != 'false'
+        )
+
+    def _player_cache_fn(self, player_url: str, /) -> str | None:
+        if not self.ie.cache.enabled:
+            return None
+        return self.ie.cache._get_cache_fn(self._CACHE_SECTION, f'player:{player_url}', 'json')
+
+    def _load_preprocessed_player(self, player_url: str, /) -> str | None:
+        if not self._preprocessed_cache_enabled():
+            return None
+        cache_fn = self._player_cache_fn(player_url)
+        mem_key = (cache_fn, player_url)
+        with _MEM_CACHE_LOCK:
+            cached = _PREPROCESSED_MEM_CACHE.get(mem_key)
+            if cached is not None:
+                if cache_fn is None or os.path.isfile(cache_fn):
+                    _PREPROCESSED_MEM_CACHE.move_to_end(mem_key)
+                    return cached
+                _PREPROCESSED_MEM_CACHE.pop(mem_key, None)
+        if not self.ie.cache.enabled:
+            return None
+        cached = self.ie.cache.load(self._CACHE_SECTION, f'player:{player_url}')
+        if cached:
+            self._remember_preprocessed_player(cache_fn, player_url, cached)
+        return cached
+
+    def _remember_preprocessed_player(self, cache_fn: str | None, player_url: str, preprocessed: str, /) -> None:
+        mem_key = (cache_fn, player_url)
+        with _MEM_CACHE_LOCK:
+            _PREPROCESSED_MEM_CACHE[mem_key] = preprocessed
+            _PREPROCESSED_MEM_CACHE.move_to_end(mem_key)
+            while len(_PREPROCESSED_MEM_CACHE) > _MAX_MEM_PLAYERS:
+                _PREPROCESSED_MEM_CACHE.popitem(last=False)
+
+    def _forget_preprocessed_player(self, player_url: str, /) -> None:
+        with _MEM_CACHE_LOCK:
+            for key in [k for k in _PREPROCESSED_MEM_CACHE if k[1] == player_url]:
+                _PREPROCESSED_MEM_CACHE.pop(key, None)
+
+    def _store_preprocessed_player(self, player_url: str, preprocessed: str, /) -> None:
+        if not self._preprocessed_cache_enabled():
+            return
+        cache_fn = self._player_cache_fn(player_url)
+        if cache_fn is not None:
+            self.ie.cache.store(self._CACHE_SECTION, f'player:{player_url}', preprocessed)
+            self._prune_player_cache(os.path.dirname(cache_fn), keep=cache_fn)
+        self._remember_preprocessed_player(cache_fn, player_url, preprocessed)
+
+    def _prune_player_cache(self, cache_dir: str, /, *, keep: str | None = None) -> None:
+        try:
+            entries = []
+            now = time.time()
+            keep_norm = os.path.normcase(os.path.abspath(keep)) if keep else None
+            with os.scandir(cache_dir) as it:
+                for entry in it:
+                    if not (entry.name.startswith(_PLAYER_CACHE_PREFIX) and entry.name.endswith('.json')):
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        mtime = entry.stat().st_mtime
+                    except OSError:
+                        continue
+                    path = entry.path
+                    if keep_norm and os.path.normcase(os.path.abspath(path)) == keep_norm:
+                        entries.append((mtime, path, True))
+                        continue
+                    if self._PLAYER_CACHE_MAX_AGE > 0 and now - mtime > self._PLAYER_CACHE_MAX_AGE:
+                        with contextlib.suppress(OSError):
+                            os.unlink(path)
+                        continue
+                    entries.append((mtime, path, False))
+            if self._MAX_CACHED_PLAYERS > 0 and len(entries) > self._MAX_CACHED_PLAYERS:
+                entries.sort(key=lambda item: (item[2], item[0]), reverse=True)
+                for _, path, is_keep in entries[self._MAX_CACHED_PLAYERS:]:
+                    if not is_keep:
+                        with contextlib.suppress(OSError):
+                            os.unlink(path)
+        except OSError:
+            pass
+
+    def _solve_for_player(self, player_url: str, grouped_requests: list[JsChallengeRequest], /) -> dict:
+        cache_enabled = self._preprocessed_cache_enabled()
+        cache_fn = self._player_cache_fn(player_url) if cache_enabled else None
+
+        def try_warm() -> dict | None:
+            if not self._has_loaded_player(player_url):
+                return None
+            if cache_fn is None or os.path.isfile(cache_fn):
+                self.logger.info(f'Solving JS challenges using {self.JS_RUNTIME_NAME}')
+                return self._solve_preprocessed(player_url, None, grouped_requests)
+            self._reset_loaded_player()
+            self._forget_preprocessed_player(player_url)
+            return None
+
+        def run_with_preprocessed(player: str) -> dict:
+            self.logger.info(f'Solving JS challenges using {self.JS_RUNTIME_NAME}')
+            output = self._solve_preprocessed(player_url, player, grouped_requests)
+            if output is None:
+                stdin = self._construct_stdin(player, True, grouped_requests)
+                output = json.loads(self._run_js_runtime(stdin))
+            return output
+
+        if (output := try_warm()) is not None:
+            return output
+
+        if (player := self._load_preprocessed_player(player_url)):
+            return run_with_preprocessed(player)
+
+        # Serialize cold preparation per player URL so concurrent lookups share one prep.
+        with _get_prep_lock(player_url):
+            if (output := try_warm()) is not None:
+                return output
+            if (player := self._load_preprocessed_player(player_url)):
+                return run_with_preprocessed(player)
+
+            video_id = next((request.video_id for request in grouped_requests), None)
+            player = self._get_player(video_id, player_url)
+            # NB: This output belongs after the player request
+            self.logger.info(f'Solving JS challenges using {self.JS_RUNTIME_NAME}')
+            stdin = self._construct_stdin(player, False, grouped_requests)
+            output = json.loads(self._run_js_runtime(stdin))
+            if (
+                output.get('type') == 'result'
+                and not any(r.get('type') == 'error' for r in output.get('responses') or ())
+                and (preprocessed := output.get('preprocessed_player'))
+            ):
+                self._store_preprocessed_player(player_url, preprocessed)
+            return output
+
     def _real_bulk_solve(self, /, requests: list[JsChallengeRequest]):
         grouped: dict[str, list[JsChallengeRequest]] = collections.defaultdict(list)
         for request in requests:
             grouped[request.input.player_url].append(request)
 
         for player_url, grouped_requests in grouped.items():
-            player = None
-            if self._ENABLE_PREPROCESSED_PLAYER_CACHE:
-                player = self.ie.cache.load(self._CACHE_SECTION, f'player:{player_url}')
+            output = self._solve_for_player(player_url, grouped_requests)
 
-            if player:
-                cached = True
-            else:
-                cached = False
-                video_id = next((request.video_id for request in grouped_requests), None)
-                player = self._get_player(video_id, player_url)
-
-            # NB: This output belongs after the player request
-            self.logger.info(f'Solving JS challenges using {self.JS_RUNTIME_NAME}')
-
-            stdin = self._construct_stdin(player, cached, grouped_requests)
-            stdout = self._run_js_runtime(stdin)
-            output = json.loads(stdout)
             if output['type'] == 'error':
+                self._reset_loaded_player()
+                self._forget_preprocessed_player(player_url)
                 raise JsChallengeProviderError(output['error'])
 
-            if self._ENABLE_PREPROCESSED_PLAYER_CACHE and (preprocessed := output.get('preprocessed_player')):
-                self.ie.cache.store(self._CACHE_SECTION, f'player:{player_url}', preprocessed)
-
+            had_error = False
             for request, response_data in zip(grouped_requests, output['responses'], strict=True):
                 if response_data['type'] == 'error':
+                    had_error = True
                     yield JsChallengeProviderResponse(request, None, response_data['error'])
                 else:
                     yield JsChallengeProviderResponse(request, JsChallengeResponse(request.type, (
                         NChallengeOutput(response_data['data']) if request.type is JsChallengeType.N
                         else SigChallengeOutput(response_data['data']))))
+            if had_error:
+                self._reset_loaded_player()
+                self._forget_preprocessed_player(player_url)
 
     def _construct_stdin(self, player: str, preprocessed: bool, requests: list[JsChallengeRequest], /) -> str:
         json_requests = [{
             'type': request.type.value,
             'challenges': request.input.challenges,
         } for request in requests]
+        if preprocessed:
+            data = {
+                'type': 'preprocessed',
+                'preprocessed_player': player,
+                'requests': json_requests,
+            }
+            return f'{_PREPROCESSED_RUNNER_JS}console.log(JSON.stringify(_runPreprocessed({json.dumps(data)})));\n'
         data = {
-            'type': 'preprocessed',
-            'preprocessed_player': player,
-            'requests': json_requests,
-        } if preprocessed else {
             'type': 'player',
             'player': player,
             'requests': json_requests,

@@ -7,6 +7,7 @@ import functools
 import hashlib
 import json
 import re
+import threading
 import time
 import urllib.parse
 
@@ -430,6 +431,11 @@ INNERTUBE_CLIENTS = {
         'FORCE_STS_SUFFIX': '001',
     },
 }
+
+
+_YTCFG_CACHE_TTL = 15 * 60
+_YTCFG_CACHE_LOCK = threading.Lock()
+_YTCFG_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
 
 
 def _split_innertube_client(client_name):
@@ -1059,6 +1065,19 @@ class YoutubeBaseInfoExtractor(InfoExtractor):
         if default_ytcfg['REQUIRE_AUTH'] and not self.is_authenticated:
             return {}
 
+        cacheable = (
+            client != 'web_embedded'
+            and not self.is_authenticated
+            and self._configuration_arg('ytcfg_cache', ['true'])[0] != 'false'
+        )
+        cache_key = (client, url)
+        if cacheable:
+            now = time.monotonic()
+            with _YTCFG_CACHE_LOCK:
+                entry = _YTCFG_CACHE.get(cache_key)
+                if entry is not None and now - entry[0] < _YTCFG_CACHE_TTL:
+                    return copy.deepcopy(entry[1])
+
         webpage = self._download_webpage_with_retries(
             url, video_id, note=f'Downloading {client.replace("_", " ").strip()} client config',
             headers=traverse_obj(default_ytcfg, {
@@ -1078,6 +1097,10 @@ class YoutubeBaseInfoExtractor(InfoExtractor):
             config_info = traverse_obj(ytcfg, (
                 'INNERTUBE_CONTEXT', 'client', 'configInfo', {dict})) or {}
             config_info.pop('appInstallData', None)
+
+        if cacheable and ytcfg:
+            with _YTCFG_CACHE_LOCK:
+                _YTCFG_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(ytcfg))
 
         return ytcfg
 

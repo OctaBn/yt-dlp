@@ -2,13 +2,18 @@
 
 # Allow direct execution
 import os
+import shutil
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
+from yt_dlp import YoutubeDL
 from yt_dlp.extractor import YoutubeIE
+from yt_dlp.extractor.youtube import _base as yt_base, _video as yt_video
 from yt_dlp.extractor.youtube._base import YoutubeBaseInfoExtractor
 
 
@@ -57,6 +62,102 @@ class TestYoutubeMisc(unittest.TestCase):
         # Small safety check to prevent "drift".
         for unit in YoutubeBaseInfoExtractor._RELATIVE_TIME_UNIT_MAP:
             self.assertIsNotNone(ert(f'1 {unit} ago'), f'unit {unit!r} did not parse')
+
+    def test_download_ytcfg_caches_static_clients(self):
+        with yt_base._YTCFG_CACHE_LOCK:
+            yt_base._YTCFG_CACHE.clear()
+        ydl = YoutubeDL({'quiet': True})
+        try:
+            ie = ydl.get_info_extractor('Youtube')
+            with mock.patch.object(ie, '_download_webpage_with_retries', return_value='HTML') as dl, \
+                    mock.patch.object(ie, 'extract_ytcfg', side_effect=lambda *_: {'PLAYER_JS_URL': '/s/player/abc/base.js', 'INNERTUBE_CONTEXT': {}}):
+                first = ie._download_ytcfg('tv_samsung', 'vid1')
+                first['MUTATED'] = True
+                second = ie._download_ytcfg('tv_samsung', 'vid2')
+                self.assertEqual(dl.call_count, 1)
+                self.assertNotIn('MUTATED', second)
+                self.assertEqual(second['PLAYER_JS_URL'], '/s/player/abc/base.js')
+
+                # web_embedded URL depends on video_id and must not be cached.
+                ie._download_ytcfg('web_embedded', 'vid1')
+                ie._download_ytcfg('web_embedded', 'vid2')
+                self.assertEqual(dl.call_count, 3)
+
+            # Empty ytcfg must not be cached.
+            with yt_base._YTCFG_CACHE_LOCK:
+                yt_base._YTCFG_CACHE.clear()
+            with mock.patch.object(ie, '_download_webpage_with_retries', return_value='HTML') as dl, \
+                    mock.patch.object(ie, 'extract_ytcfg', return_value={}):
+                self.assertEqual(ie._download_ytcfg('tv_samsung', 'vid1'), {})
+                self.assertEqual(ie._download_ytcfg('tv_samsung', 'vid2'), {})
+                self.assertEqual(dl.call_count, 2)
+        finally:
+            ydl.close()
+            with yt_base._YTCFG_CACHE_LOCK:
+                yt_base._YTCFG_CACHE.clear()
+
+    def test_download_ytcfg_opt_out(self):
+        with yt_base._YTCFG_CACHE_LOCK:
+            yt_base._YTCFG_CACHE.clear()
+        ydl = YoutubeDL({'quiet': True, 'extractor_args': {'youtube': {'ytcfg_cache': ['false']}}})
+        try:
+            ie = ydl.get_info_extractor('Youtube')
+            with mock.patch.object(ie, '_download_webpage_with_retries', return_value='HTML') as dl, \
+                    mock.patch.object(ie, 'extract_ytcfg', return_value={'STS': 20790}):
+                ie._download_ytcfg('tv_samsung', 'vid1')
+                ie._download_ytcfg('tv_samsung', 'vid2')
+                self.assertEqual(dl.call_count, 2)
+        finally:
+            ydl.close()
+            with yt_base._YTCFG_CACHE_LOCK:
+                yt_base._YTCFG_CACHE.clear()
+
+    def test_extract_signature_timestamp_persists_to_disk_cache(self):
+        tmp_dir = tempfile.mkdtemp(prefix='ytdlp_sts_')
+        try:
+            player_url = 'https://www.youtube.com/s/player/deadbeef/base.js'
+            ydl1 = YoutubeDL({'quiet': True, 'cachedir': tmp_dir})
+            try:
+                ie1 = ydl1.get_info_extractor('Youtube')
+                with mock.patch.object(ie1, '_load_player', return_value='signatureTimestamp:20790') as load1:
+                    self.assertEqual(ie1._extract_signature_timestamp('vid1', player_url), 20790)
+                    load1.assert_called_once()
+            finally:
+                ydl1.close()
+
+            # A brand-new YoutubeDL instance should read sts from disk cache without downloading player JS.
+            ydl2 = YoutubeDL({'quiet': True, 'cachedir': tmp_dir})
+            try:
+                ie2 = ydl2.get_info_extractor('Youtube')
+                with mock.patch.object(ie2, '_load_player', side_effect=AssertionError('should not fetch player')):
+                    self.assertEqual(ie2._extract_signature_timestamp('vid2', player_url), 20790)
+            finally:
+                ydl2.close()
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    def test_vod_hls_skip_only_affects_non_live(self):
+        ydl = YoutubeDL({'quiet': True, 'extractor_args': {'youtube': {'skip': ['vod_hls']}}})
+        try:
+            ie = ydl.get_info_extractor('Youtube')
+            pr = {
+                'streamingData': {
+                    'hlsManifestUrl': 'https://manifest.googlevideo.com/api/manifest/hls_variant/index.m3u8',
+                    yt_video.STREAMING_DATA_CLIENT_NAME: 'visionos',
+                    yt_video.STREAMING_DATA_FETCH_GVS_PO_TOKEN: lambda **kw: None,
+                    yt_video.STREAMING_DATA_FETCH_SUBS_PO_TOKEN: lambda **kw: None,
+                    yt_video.STREAMING_DATA_PLAYER_TOKEN_PROVIDED: False,
+                    yt_video.STREAMING_DATA_IS_PREMIUM_SUBSCRIBER: False,
+                    yt_video.STREAMING_DATA_AVAILABLE_AT_TIMESTAMP: 0,
+                },
+            }
+            with mock.patch.object(ie, '_extract_m3u8_formats_and_subtitles', return_value=([], {})) as m3u8:
+                list(ie._extract_formats_and_subtitles('vid1', [pr], {}, 'not_live', 120))
+                m3u8.assert_not_called()
+                list(ie._extract_formats_and_subtitles('vid2', [pr], {}, 'is_live', None))
+                m3u8.assert_called_once()
+        finally:
+            ydl.close()
 
 
 if __name__ == '__main__':
