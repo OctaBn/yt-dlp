@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import json
 import pathlib
 import shlex
@@ -22,89 +23,109 @@ from yt_dlp.utils import Popen
 _REPLY_PREFIX = '__YTDLP_QJS__'
 _MAX_SKIPPED_LINES = 64
 _IDLE_TIMEOUT = 300.0
+# Limits for a QuickJS that stops answering. Normal solves take well under a second,
+# loading a prepared player a few, and preparing one from scratch several more on a phone.
+_SOLVE_TIMEOUT = 15.0
+_LOAD_TIMEOUT = 30.0
+_ONESHOT_TIMEOUT = 120.0
 
 _PERSISTENT_WORKER_JS = f'''\
 "use strict";
-const _out = std.out;
-const _in = std.in;
-const _loadFile = std.loadFile;
-const _PREFIX = {json.dumps(_REPLY_PREFIX)};
-if (typeof structuredClone !== "function") {{
-  globalThis.structuredClone = function (x) {{ return JSON.parse(JSON.stringify(x)); }};
-}}
-const _silence = function () {{}};
-if (typeof globalThis.console === "object" && globalThis.console !== null) {{
-  globalThis.console.log = _silence;
-  globalThis.console.info = _silence;
-  globalThis.console.debug = _silence;
-  globalThis.console.warn = _silence;
-}}
-if (typeof globalThis.print === "function") {{
-  globalThis.print = _silence;
-}}
-let _solvers = null;
-function _reply(obj) {{
-  _out.puts(_PREFIX + JSON.stringify(obj) + "\\n");
-  _out.flush();
-}}
-function _solveRequests(solvers, requests) {{
-  return requests.map(function (req) {{
-    if (req.type !== "n" && req.type !== "sig") {{
-      return {{ type: "error", error: "Unknown request type: " + req.type }};
-    }}
-    const solver = solvers[req.type];
-    if (!solver) {{
-      return {{ type: "error", error: "Failed to extract " + req.type + " function" }};
-    }}
-    try {{
-      const data = {{}};
-      for (let i = 0; i < req.challenges.length; i++) {{
-        const c = req.challenges[i];
-        data[c] = solver(c);
-      }}
-      return {{ type: "result", data: data }};
-    }} catch (error) {{
-      return {{
-        type: "error",
-        error: error instanceof Error ? (error.message + "\\n" + error.stack) : String(error),
-      }};
-    }}
+(function () {{
+  const _out = std.out;
+  const _in = std.in;
+  const _loadFile = std.loadFile;
+  const _exit = std.exit;
+  // YouTube's code runs in the global scope: take away the file and process access
+  // that --std puts there. The names above are only visible in this function.
+  ["std", "os", "bjson", "__loadScript"].forEach(function (name) {{
+    Reflect.deleteProperty(globalThis, name);
   }});
-}}
-while (true) {{
-  const line = _in.getline();
-  if (line === null) break;
-  if (!line) continue;
-  try {{
-    const msg = JSON.parse(line);
-    if (msg.op === "load") {{
-      const code = _loadFile(msg.file);
-      if (code === null || code === undefined) {{
-        throw new Error("Failed to read preprocessed player file");
+  const _PREFIX = {json.dumps(_REPLY_PREFIX)};
+  if (typeof structuredClone !== "function") {{
+    globalThis.structuredClone = function (x) {{ return JSON.parse(JSON.stringify(x)); }};
+  }}
+  const _silence = function () {{}};
+  if (typeof globalThis.console === "object" && globalThis.console !== null) {{
+    globalThis.console.log = _silence;
+    globalThis.console.info = _silence;
+    globalThis.console.debug = _silence;
+    globalThis.console.warn = _silence;
+  }}
+  if (typeof globalThis.print === "function") {{
+    globalThis.print = _silence;
+  }}
+  let _solvers = null;
+  function _reply(obj) {{
+    _out.puts(_PREFIX + JSON.stringify(obj) + "\\n");
+    _out.flush();
+  }}
+  function _solveRequests(solvers, requests) {{
+    return requests.map(function (req) {{
+      if (req.type !== "n" && req.type !== "sig") {{
+        return {{ type: "error", error: "Unknown request type: " + req.type }};
       }}
-      const resultObj = {{ n: null, sig: null }};
-      Function("_result", code)(resultObj);
-      _solvers = resultObj;
-    }}
-    if (!_solvers) {{
-      _reply({{ type: "error", error: "No player loaded" }});
-      continue;
-    }}
-    _reply({{ type: "result", responses: _solveRequests(_solvers, msg.requests || []) }});
-  }} catch (error) {{
-    _reply({{
-      type: "error",
-      error: error instanceof Error ? (error.message + "\\n" + error.stack) : String(error),
+      const solver = solvers[req.type];
+      if (!solver) {{
+        return {{ type: "error", error: "Failed to extract " + req.type + " function" }};
+      }}
+      try {{
+        const data = {{}};
+        for (let i = 0; i < req.challenges.length; i++) {{
+          const c = req.challenges[i];
+          data[c] = solver(c);
+        }}
+        return {{ type: "result", data: data }};
+      }} catch (error) {{
+        return {{
+          type: "error",
+          error: error instanceof Error ? (error.message + "\\n" + error.stack) : String(error),
+        }};
+      }}
     }});
   }}
-}}
+  while (true) {{
+    const line = _in.getline();
+    if (line === null) break;
+    if (!line) continue;
+    try {{
+      const msg = JSON.parse(line);
+      if (msg.op === "load") {{
+        const code = _loadFile(msg.file);
+        if (code === null || code === undefined) {{
+          throw new Error("Failed to read preprocessed player file");
+        }}
+        const resultObj = {{ n: null, sig: null }};
+        Function("_result", code)(resultObj);
+        _solvers = resultObj;
+      }}
+      if (!_solvers) {{
+        _reply({{ type: "error", error: "No player loaded" }});
+        continue;
+      }}
+      _reply({{ type: "result", responses: _solveRequests(_solvers, msg.requests || []) }});
+    }} catch (error) {{
+      _reply({{
+        type: "error",
+        error: error instanceof Error ? (error.message + "\\n" + error.stack) : String(error),
+      }});
+    }}
+  }}
+  // Quit here: pending promises would run now, and import("std") is one way back to std
+  _exit(0);
+}})();
 '''
 
 
 class _PersistentQuickJSWorker:
     """Keeps one QuickJS process warm with a single compiled preprocessed player."""
 
-    def __init__(self, idle_timeout: float = _IDLE_TIMEOUT):
+    def __init__(
+        self,
+        idle_timeout: float = _IDLE_TIMEOUT,
+        solve_timeout: float = _SOLVE_TIMEOUT,
+        load_timeout: float = _LOAD_TIMEOUT,
+    ):
         self._lock = threading.Lock()
         self._proc: Popen | None = None
         self._script_path: pathlib.Path | None = None
@@ -112,6 +133,8 @@ class _PersistentQuickJSWorker:
         self._player_url: str | None = None
         self._timer: threading.Timer | None = None
         self._idle_timeout = idle_timeout
+        self._solve_timeout = solve_timeout
+        self._load_timeout = load_timeout
         self._supported_paths: set[str] = set()
         self._unsupported_paths: set[str] = set()
 
@@ -137,6 +160,18 @@ class _PersistentQuickJSWorker:
             timer.start()
             self._timer = timer
 
+    def _abort_locked(self, reader: threading.Thread) -> None:
+        """Kill a QuickJS that `reader` is still waiting for"""
+        proc = self._proc
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            reader.join(timeout=1)
+            if reader.is_alive():
+                # Closing pipes that are still being read would block; leave them to `reader`
+                proc.stdin = proc.stdout = None
+        self._close_locked()
+
     def _close_locked(self) -> None:
         self._cancel_timer_locked()
         proc, self._proc = self._proc, None
@@ -159,10 +194,8 @@ class _PersistentQuickJSWorker:
                     pass
             for stream in (proc.stdout, proc.stderr):
                 if stream:
-                    try:
+                    with contextlib.suppress(OSError):
                         stream.close()
-                    except OSError:
-                        pass
         if script_path is not None:
             script_path.unlink(missing_ok=True)
 
@@ -200,22 +233,40 @@ class _PersistentQuickJSWorker:
         self._player_url = None
         return True
 
-    def _exchange_locked(self, payload: dict) -> dict | None:
+    def _exchange_locked(self, payload: dict, timeout: float) -> dict | None:
+        """Returns None if QuickJS quit or replied with garbage. Raises TimeoutError if it hung (and was killed)"""
         proc = self._proc
         if proc is None or proc.poll() is not None or proc.stdin is None or proc.stdout is None:
             return None
+        stdin, stdout = proc.stdin, proc.stdout
+        reply = None
+
+        def exchange():
+            nonlocal reply
+            with contextlib.suppress(OSError, ValueError):
+                stdin.write(json.dumps(payload) + '\n')
+                stdin.flush()
+                for _ in range(_MAX_SKIPPED_LINES):
+                    line = stdout.readline()
+                    if not line:
+                        return
+                    if line.startswith(_REPLY_PREFIX):
+                        reply = json.loads(line[len(_REPLY_PREFIX):])
+                        return
+
+        # Pipes have no portable read timeout, so wait for a thread instead
+        reader = threading.Thread(target=exchange, name='ytdlp-quickjs', daemon=True)
+        reader.start()
         try:
-            proc.stdin.write(json.dumps(payload) + '\n')
-            proc.stdin.flush()
-            for _ in range(_MAX_SKIPPED_LINES):
-                line = proc.stdout.readline()
-                if not line:
-                    return None
-                if line.startswith(_REPLY_PREFIX):
-                    return json.loads(line[len(_REPLY_PREFIX):])
-        except (OSError, ValueError):
-            return None
-        return None
+            reader.join(timeout)
+        except BaseException:  # Including KeyboardInterrupt
+            # Its late reply must not be taken for the answer to the next request
+            self._abort_locked(reader)
+            raise
+        if reader.is_alive():
+            self._abort_locked(reader)
+            raise TimeoutError(f'QuickJS did not answer within {timeout:g} seconds')
+        return reply
 
     def solve(
         self,
@@ -236,7 +287,12 @@ class _PersistentQuickJSWorker:
                 and self._player_url == player_url
             )
             if warm_hit:
-                output = self._exchange_locked({'op': 'solve', 'requests': json_requests})
+                try:
+                    output = self._exchange_locked(
+                        {'op': 'solve', 'requests': json_requests}, self._solve_timeout)
+                except TimeoutError:
+                    # Try once more in a new process
+                    output = None
                 if output is not None:
                     self._arm_timer_locked()
                     return output
@@ -261,7 +317,9 @@ class _PersistentQuickJSWorker:
                     'op': 'load',
                     'file': str(player_path),
                     'requests': json_requests,
-                })
+                }, self._load_timeout)
+            except TimeoutError as e:
+                return {'type': 'error', 'error': str(e)}
             finally:
                 player_path.unlink(missing_ok=True)
 
@@ -345,7 +403,11 @@ class QuickJSJCP(EJSBaseJCP, BuiltinIEContentProvider):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             ) as proc:
-                stdout, stderr = proc.communicate_or_kill()
+                try:
+                    stdout, stderr = proc.communicate_or_kill(timeout=_ONESHOT_TIMEOUT)
+                except subprocess.TimeoutExpired as e:
+                    raise JsChallengeProviderError(
+                        f'QuickJS did not finish within {_ONESHOT_TIMEOUT:g} seconds') from e
                 if proc.returncode or stderr:
                     msg = f'Error running QuickJS process (returncode: {proc.returncode})'
                     if stderr:

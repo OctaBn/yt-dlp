@@ -46,6 +46,11 @@ _MEM_CACHE_LOCK = threading.Lock()
 _PREPROCESSED_MEM_CACHE: collections.OrderedDict[tuple[str | None, str], str] = collections.OrderedDict()
 _PREP_LOCKS_GUARD = threading.Lock()
 _PREP_LOCKS: dict[str, threading.Lock] = {}
+# A prepared player that fails is replaced at most this often, so one video
+# with an unsolvable challenge can't force a slow rebuild on every lookup.
+_DISCARD_COOLDOWN = 5 * 60
+_DISCARD_LOCK = threading.Lock()
+_LAST_DISCARD: collections.OrderedDict[tuple[str | None, str], float] = collections.OrderedDict()
 
 
 def _get_prep_lock(player_url: str) -> threading.Lock:
@@ -247,9 +252,14 @@ class EJSBaseJCP(JsChallengeProvider):
                 _PREPROCESSED_MEM_CACHE.pop(mem_key, None)
         if not self.ie.cache.enabled:
             return None
-        cached = self.ie.cache.load(self._CACHE_SECTION, f'player:{player_url}')
-        if cached:
-            self._remember_preprocessed_player(cache_fn, player_url, cached)
+        entry = self.ie.cache.load(self._CACHE_SECTION, f'player:{player_url}')
+        # A player prepared by another solver version is prepared again and overwritten
+        if not isinstance(entry, dict) or entry.get('solver_version') != self._SCRIPT_VERSION:
+            return None
+        cached = entry.get('player')
+        if not cached or not isinstance(cached, str):
+            return None
+        self._remember_preprocessed_player(cache_fn, player_url, cached)
         return cached
 
     def _remember_preprocessed_player(self, cache_fn: str | None, player_url: str, preprocessed: str, /) -> None:
@@ -260,17 +270,56 @@ class EJSBaseJCP(JsChallengeProvider):
             while len(_PREPROCESSED_MEM_CACHE) > _MAX_MEM_PLAYERS:
                 _PREPROCESSED_MEM_CACHE.popitem(last=False)
 
-    def _forget_preprocessed_player(self, player_url: str, /) -> None:
+    def _forget_preprocessed_player(self, player_url: str, /) -> bool:
         with _MEM_CACHE_LOCK:
-            for key in [k for k in _PREPROCESSED_MEM_CACHE if k[1] == player_url]:
+            keys = [k for k in _PREPROCESSED_MEM_CACHE if k[1] == player_url]
+            for key in keys:
                 _PREPROCESSED_MEM_CACHE.pop(key, None)
+            return bool(keys)
+
+    def _discard_preprocessed_player(self, player_url: str, started: float, /) -> bool:
+        """
+        Drop a prepared player that failed in an attempt begun at `started` (monotonic).
+        Returns whether solving again would use a newly prepared one.
+        """
+        self._reset_loaded_player()
+        forgotten = self._forget_preprocessed_player(player_url)
+        if not self._preprocessed_cache_enabled():
+            return False
+        cache_fn = self._player_cache_fn(player_url)
+        key = (cache_fn, player_url)
+        with _DISCARD_LOCK:
+            now = time.monotonic()
+            last = _LAST_DISCARD.get(key)
+            if last is not None:
+                if last >= started:
+                    # A concurrent lookup already dropped the copy this one used
+                    return True
+                if now - last < _DISCARD_COOLDOWN:
+                    return False
+            if cache_fn is None:
+                if not forgotten:
+                    return False
+            else:
+                try:
+                    os.unlink(cache_fn)
+                except OSError:
+                    return False
+            _LAST_DISCARD[key] = now
+            _LAST_DISCARD.move_to_end(key)
+            while len(_LAST_DISCARD) > 32:
+                _LAST_DISCARD.popitem(last=False)
+            return True
 
     def _store_preprocessed_player(self, player_url: str, preprocessed: str, /) -> None:
         if not self._preprocessed_cache_enabled():
             return
         cache_fn = self._player_cache_fn(player_url)
         if cache_fn is not None:
-            self.ie.cache.store(self._CACHE_SECTION, f'player:{player_url}', preprocessed)
+            self.ie.cache.store(self._CACHE_SECTION, f'player:{player_url}', {
+                'solver_version': self._SCRIPT_VERSION,
+                'player': preprocessed,
+            })
             self._prune_player_cache(os.path.dirname(cache_fn), keep=cache_fn)
         self._remember_preprocessed_player(cache_fn, player_url, preprocessed)
 
@@ -307,7 +356,8 @@ class EJSBaseJCP(JsChallengeProvider):
         except OSError:
             pass
 
-    def _solve_for_player(self, player_url: str, grouped_requests: list[JsChallengeRequest], /) -> dict:
+    def _solve_for_player(self, player_url: str, grouped_requests: list[JsChallengeRequest], /) -> tuple[dict, bool]:
+        """Returns the output and whether it came from an already prepared player"""
         cache_enabled = self._preprocessed_cache_enabled()
         cache_fn = self._player_cache_fn(player_url) if cache_enabled else None
 
@@ -326,21 +376,24 @@ class EJSBaseJCP(JsChallengeProvider):
             output = self._solve_preprocessed(player_url, player, grouped_requests)
             if output is None:
                 stdin = self._construct_stdin(player, True, grouped_requests)
-                output = json.loads(self._run_js_runtime(stdin))
+                try:
+                    output = json.loads(self._run_js_runtime(stdin))
+                except (JsChallengeProviderError, ValueError) as e:
+                    output = {'type': 'error', 'error': str(e)}
             return output
 
         if (output := try_warm()) is not None:
-            return output
+            return output, True
 
         if (player := self._load_preprocessed_player(player_url)):
-            return run_with_preprocessed(player)
+            return run_with_preprocessed(player), True
 
         # Serialize cold preparation per player URL so concurrent lookups share one prep.
         with _get_prep_lock(player_url):
             if (output := try_warm()) is not None:
-                return output
+                return output, True
             if (player := self._load_preprocessed_player(player_url)):
-                return run_with_preprocessed(player)
+                return run_with_preprocessed(player), True
 
             video_id = next((request.video_id for request in grouped_requests), None)
             player = self._get_player(video_id, player_url)
@@ -354,7 +407,27 @@ class EJSBaseJCP(JsChallengeProvider):
                 and (preprocessed := output.get('preprocessed_player'))
             ):
                 self._store_preprocessed_player(player_url, preprocessed)
+            return output, False
+
+    def _solve_with_recovery(self, player_url: str, grouped_requests: list[JsChallengeRequest], /) -> dict:
+        """Solve, and if a prepared player fails, replace it and try once more"""
+        started = time.monotonic()
+        output, was_prepared = self._solve_for_player(player_url, grouped_requests)
+        failed = output['type'] == 'error' or any(
+            response['type'] == 'error' for response in output['responses'])
+        if not failed or not was_prepared or not self._discard_preprocessed_player(player_url, started):
             return output
+
+        self.logger.debug('Preparing the player again, as the prepared one failed')
+        # If that fails altogether, keep the challenges the first attempt did solve
+        has_partial = output['type'] != 'error'
+        try:
+            retried, _ = self._solve_for_player(player_url, grouped_requests)
+        except (JsChallengeProviderError, ValueError):
+            if not has_partial:
+                raise
+            return output
+        return output if has_partial and retried['type'] == 'error' else retried
 
     def _real_bulk_solve(self, /, requests: list[JsChallengeRequest]):
         grouped: dict[str, list[JsChallengeRequest]] = collections.defaultdict(list)
@@ -362,25 +435,18 @@ class EJSBaseJCP(JsChallengeProvider):
             grouped[request.input.player_url].append(request)
 
         for player_url, grouped_requests in grouped.items():
-            output = self._solve_for_player(player_url, grouped_requests)
+            output = self._solve_with_recovery(player_url, grouped_requests)
 
             if output['type'] == 'error':
-                self._reset_loaded_player()
-                self._forget_preprocessed_player(player_url)
                 raise JsChallengeProviderError(output['error'])
 
-            had_error = False
             for request, response_data in zip(grouped_requests, output['responses'], strict=True):
                 if response_data['type'] == 'error':
-                    had_error = True
                     yield JsChallengeProviderResponse(request, None, response_data['error'])
                 else:
                     yield JsChallengeProviderResponse(request, JsChallengeResponse(request.type, (
                         NChallengeOutput(response_data['data']) if request.type is JsChallengeType.N
                         else SigChallengeOutput(response_data['data']))))
-            if had_error:
-                self._reset_loaded_player()
-                self._forget_preprocessed_player(player_url)
 
     def _construct_stdin(self, player: str, preprocessed: bool, requests: list[JsChallengeRequest], /) -> str:
         json_requests = [{

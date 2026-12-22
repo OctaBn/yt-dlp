@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -14,6 +15,7 @@ from unittest import mock
 from yt_dlp import YoutubeDL
 from yt_dlp.extractor.youtube.jsc._builtin import ejs, quickjs
 from yt_dlp.extractor.youtube.jsc.provider import (
+    JsChallengeProviderError,
     JsChallengeRequest,
     JsChallengeType,
     NChallengeInput,
@@ -34,12 +36,24 @@ _result.sig = (s) => "BSIG:" + s;
 '''
 
 
+# The hang ends by itself, as killing the .cmd shim on Windows leaves Node running
+_HANG_SECONDS = 5
+_FAKE_PREPROCESSED_HANG = f'''
+_result.n = (s) => {{
+  const end = Date.now() + (s === "hang" ? {_HANG_SECONDS * 1000} : 0);
+  while (Date.now() < end);
+  return s;
+}};
+'''
+
+
 def _make_fake_qjs_wrapper(tmp_dir, node_path, log_path):
     """Creates a Node-backed shim implementing QuickJS --std --script with std.in/out/loadFile."""
     shim_js = os.path.join(tmp_dir, 'qjs_shim.cjs')
     with open(shim_js, 'w', encoding='utf-8') as f:
         f.write(textwrap.dedent('''\
             const fs = require('fs');
+            const vm = require('vm');
             const args = process.argv.slice(2);
             const scriptIdx = args.indexOf('--script');
             const scriptPath = scriptIdx >= 0 ? args[scriptIdx + 1] : args[args.length - 1];
@@ -50,6 +64,7 @@ def _make_fake_qjs_wrapper(tmp_dir, node_path, log_path):
               let buf = Buffer.alloc(0);
               const chunk = Buffer.alloc(4096);
               let eof = false;
+              globalThis.os = {};
               globalThis.std = {
                 in: {
                   getline() {
@@ -89,10 +104,12 @@ def _make_fake_qjs_wrapper(tmp_dir, node_path, log_path):
                   flush() {},
                 },
                 loadFile(p) { return fs.readFileSync(p, 'utf8'); },
+                exit(code) { process.exit(code); },
               };
             }
             const code = fs.readFileSync(scriptPath, 'utf8');
-            (0, eval)(code);
+            // As a global script, like QuickJS: its top-level names are visible to the player
+            vm.runInThisContext(code);
         '''))
     if os.name == 'nt':
         exe = os.path.join(tmp_dir, 'fake_qjs.cmd')
@@ -139,6 +156,26 @@ class TestQuickJSPersistentWorker(unittest.TestCase):
         info = JsRuntimeInfo(name='quickjs', path=self.fake_qjs, version='2025-04-26', version_tuple=(2025, 4, 26))
         return ydl, ie, provider, info
 
+    def _cache_player(self, ie, provider, url, player, solver_version=None):
+        ie.cache.store(provider._CACHE_SECTION, f'player:{url}', {
+            'solver_version': solver_version or provider._SCRIPT_VERSION,
+            'player': player,
+        })
+
+    @contextlib.contextmanager
+    def _fresh_preparation(self, provider, info, data, player=_FAKE_PREPROCESSED_A):
+        """Fakes downloading and preparing a player from scratch. Yields the mock for the download"""
+        output = json.dumps({
+            'type': 'result',
+            'preprocessed_player': player,
+            'responses': [{'type': 'result', 'data': data}],
+        })
+        with mock.patch.object(quickjs.QuickJSJCP, 'runtime_info', new_callable=mock.PropertyMock, return_value=info), \
+                mock.patch.object(provider, '_get_player', return_value='RAW') as get_player, \
+                mock.patch.object(provider, '_construct_stdin', return_value='SCRIPT'), \
+                mock.patch.object(provider, '_run_js_runtime', return_value=output):
+            yield get_player
+
     def test_preprocessed_stdin_skips_lib_and_core_scripts(self):
         cache_dir = os.path.join(self.tmp_dir, 'cache_stdin')
         ydl, _, provider, _ = self._make_provider(cache_dir)
@@ -162,8 +199,8 @@ class TestQuickJSPersistentWorker(unittest.TestCase):
         try:
             url_a = 'https://www.youtube.com/s/player/aaaa/base.js'
             url_b = 'https://www.youtube.com/s/player/bbbb/base.js'
-            ie.cache.store(provider._CACHE_SECTION, f'player:{url_a}', _FAKE_PREPROCESSED_A)
-            ie.cache.store(provider._CACHE_SECTION, f'player:{url_b}', _FAKE_PREPROCESSED_B)
+            self._cache_player(ie, provider, url_a, _FAKE_PREPROCESSED_A)
+            self._cache_player(ie, provider, url_b, _FAKE_PREPROCESSED_B)
 
             with mock.patch.object(quickjs.QuickJSJCP, 'runtime_info', new_callable=mock.PropertyMock, return_value=info):
                 req1 = JsChallengeRequest(JsChallengeType.N, NChallengeInput(url_a, ['hello']))
@@ -194,7 +231,7 @@ class TestQuickJSPersistentWorker(unittest.TestCase):
         ydl, ie, provider, info = self._make_provider(cache_dir)
         try:
             url_a = 'https://www.youtube.com/s/player/wipe/base.js'
-            ie.cache.store(provider._CACHE_SECTION, f'player:{url_a}', _FAKE_PREPROCESSED_A)
+            self._cache_player(ie, provider, url_a, _FAKE_PREPROCESSED_A)
 
             with mock.patch.object(quickjs.QuickJSJCP, 'runtime_info', new_callable=mock.PropertyMock, return_value=info):
                 req1 = JsChallengeRequest(JsChallengeType.N, NChallengeInput(url_a, ['one']))
@@ -256,7 +293,7 @@ class TestQuickJSPersistentWorker(unittest.TestCase):
         ydl, ie, provider, _ = self._make_provider(cache_dir)
         try:
             url_a = 'https://www.youtube.com/s/player/fb/base.js'
-            ie.cache.store(provider._CACHE_SECTION, f'player:{url_a}', _FAKE_PREPROCESSED_A)
+            self._cache_player(ie, provider, url_a, _FAKE_PREPROCESSED_A)
             bad_info = JsRuntimeInfo(
                 name='quickjs', path=sys.executable, version='2025-04-26', version_tuple=(2025, 4, 26))
             with mock.patch.object(quickjs.QuickJSJCP, 'runtime_info', new_callable=mock.PropertyMock, return_value=bad_info), \
@@ -294,7 +331,7 @@ class TestQuickJSPersistentWorker(unittest.TestCase):
 
             # Create an expired player file (20 days old) and verify age pruning removes it.
             expired_url = 'https://www.youtube.com/s/player/expired/base.js'
-            ie.cache.store(provider._CACHE_SECTION, f'player:{expired_url}', _FAKE_PREPROCESSED_A)
+            self._cache_player(ie, provider, expired_url, _FAKE_PREPROCESSED_A)
             expired_fn = ie.cache._get_cache_fn(provider._CACHE_SECTION, f'player:{expired_url}', 'json')
             old_ts = time.time() - (20 * 24 * 60 * 60)
             os.utime(expired_fn, (old_ts, old_ts))
@@ -370,6 +407,181 @@ class TestQuickJSPersistentWorker(unittest.TestCase):
             ie = ydl.get_info_extractor('Youtube')
             provider = quickjs.QuickJSJCP(ie, mock.MagicMock(), {})
             self.assertFalse(provider._preprocessed_cache_enabled())
+        finally:
+            ydl.close()
+
+    def test_hung_solve_is_killed_and_worker_recovers(self):
+        url = 'https://www.youtube.com/s/player/hang/base.js'
+        worker = quickjs._PersistentQuickJSWorker(solve_timeout=0.5)
+        try:
+            ok = [{'type': 'n', 'challenges': ['ab']}]
+            self.assertEqual(
+                worker.solve(self.fake_qjs, url, _FAKE_PREPROCESSED_HANG, ok)['responses'][0]['data'], {'ab': 'ab'})
+
+            started = time.monotonic()
+            self.assertIsNone(worker.solve(self.fake_qjs, url, None, [{'type': 'n', 'challenges': ['hang']}]))
+            self.assertLess(time.monotonic() - started, _HANG_SECONDS)
+            self.assertFalse(worker.has_player(self.fake_qjs, url))
+
+            # The late reply to the hung request must not reach this one
+            self.assertEqual(
+                worker.solve(self.fake_qjs, url, _FAKE_PREPROCESSED_HANG, ok)['responses'][0]['data'], {'ab': 'ab'})
+        finally:
+            worker.close()
+
+    def test_hung_load_reports_error(self):
+        worker = quickjs._PersistentQuickJSWorker(load_timeout=0.5)
+        try:
+            started = time.monotonic()
+            output = worker.solve(
+                self.fake_qjs, 'https://www.youtube.com/s/player/hang/base.js',
+                _FAKE_PREPROCESSED_HANG, [{'type': 'n', 'challenges': ['hang']}])
+            self.assertLess(time.monotonic() - started, _HANG_SECONDS)
+            self.assertEqual(output['type'], 'error')
+            self.assertIn('did not answer', output['error'])
+            self.assertIsNone(worker._proc)
+            self.assertNotIn(self.fake_qjs, worker._unsupported_paths)
+        finally:
+            worker.close()
+
+    def test_hung_oneshot_raises(self):
+        ydl, _, provider, info = self._make_provider(os.path.join(self.tmp_dir, 'cache_oneshot'))
+        try:
+            with mock.patch.object(quickjs.QuickJSJCP, 'runtime_info', new_callable=mock.PropertyMock, return_value=info), \
+                    mock.patch.object(quickjs, '_ONESHOT_TIMEOUT', 0.5), \
+                    self.assertRaisesRegex(JsChallengeProviderError, 'did not finish'):
+                provider._run_js_runtime('const end = Date.now() + 3000; while (Date.now() < end);')
+        finally:
+            ydl.close()
+
+    def test_failing_cached_player_is_replaced(self):
+        failing = {
+            'solver': '_result.n = () => { throw new Error("bad solver"); };',
+            'load': 'throw new Error("bad player");',
+        }
+        for name, bad_player in failing.items():
+            with self.subTest(name):
+                ydl, ie, provider, info = self._make_provider(os.path.join(self.tmp_dir, f'cache_bad_{name}'))
+                try:
+                    url = f'https://www.youtube.com/s/player/bad{name}/base.js'
+                    self._cache_player(ie, provider, url, bad_player)
+                    request = JsChallengeRequest(JsChallengeType.N, NChallengeInput(url, ['ab']))
+                    with self._fresh_preparation(provider, info, {'ab': 'FRESH'}) as get_player:
+                        res = list(provider.bulk_solve([request]))
+                        self.assertEqual(res[0].response.output.results, {'ab': 'FRESH'})
+                        get_player.assert_called_once()
+
+                        # The replacement is what's used from now on
+                        res = list(provider.bulk_solve([request]))
+                        self.assertEqual(res[0].response.output.results, {'ab': 'A:ba'})
+                        get_player.assert_called_once()
+                finally:
+                    ydl.close()
+
+    def test_failing_player_is_not_replaced_repeatedly(self):
+        ydl, ie, provider, info = self._make_provider(os.path.join(self.tmp_dir, 'cache_cooldown'))
+        try:
+            url = 'https://www.youtube.com/s/player/cooldown/base.js'
+            bad_player = '_result.n = () => { throw new Error("bad solver"); };'
+            self._cache_player(ie, provider, url, bad_player)
+            request = JsChallengeRequest(JsChallengeType.N, NChallengeInput(url, ['ab']))
+            with self._fresh_preparation(provider, info, {'ab': 'FRESH'}, player=bad_player) as get_player:
+                self.assertIsNone(next(provider.bulk_solve([request])).error)
+                self.assertIn('bad solver', str(next(provider.bulk_solve([request])).error))
+                get_player.assert_called_once()
+            self.assertTrue(os.path.isfile(provider._player_cache_fn(url)))
+        finally:
+            ydl.close()
+
+    def test_concurrent_lookups_share_one_discard(self):
+        ydl, ie, provider, _ = self._make_provider(os.path.join(self.tmp_dir, 'cache_discard'))
+        try:
+            url = 'https://www.youtube.com/s/player/discard/base.js'
+            self.assertFalse(provider._discard_preprocessed_player(url, time.monotonic()))
+            self._cache_player(ie, provider, url, _FAKE_PREPROCESSED_A)
+            started = time.monotonic()
+            self.assertTrue(provider._discard_preprocessed_player(url, started))
+            # Another lookup replaced the player while this one was failing with the old copy
+            self._cache_player(ie, provider, url, _FAKE_PREPROCESSED_B)
+            self.assertTrue(provider._discard_preprocessed_player(url, started))
+            self.assertTrue(os.path.isfile(provider._player_cache_fn(url)))
+        finally:
+            ydl.close()
+
+    def test_player_from_other_solver_version_is_prepared_again(self):
+        ydl, ie, provider, info = self._make_provider(os.path.join(self.tmp_dir, 'cache_version'))
+        try:
+            old_url = 'https://www.youtube.com/s/player/oldversion/base.js'
+            self._cache_player(ie, provider, old_url, _FAKE_PREPROCESSED_B, solver_version='0.0.1')
+            # Written by earlier versions of this fork
+            plain_url = 'https://www.youtube.com/s/player/plain/base.js'
+            ie.cache.store(provider._CACHE_SECTION, f'player:{plain_url}', _FAKE_PREPROCESSED_B)
+
+            for url in (old_url, plain_url):
+                request = JsChallengeRequest(JsChallengeType.N, NChallengeInput(url, ['ab']))
+                with self._fresh_preparation(provider, info, {'ab': 'FRESH'}) as get_player:
+                    res = list(provider.bulk_solve([request]))
+                self.assertEqual(res[0].response.output.results, {'ab': 'FRESH'})
+                get_player.assert_called_once()
+                self.assertEqual(
+                    ie.cache.load(provider._CACHE_SECTION, f'player:{url}'),
+                    {'solver_version': provider._SCRIPT_VERSION, 'player': _FAKE_PREPROCESSED_A})
+        finally:
+            ydl.close()
+
+    def test_player_cannot_reach_std(self):
+        player = '''
+        _result.n = () => ["std", "os", "_in", "_out", "_loadFile", "_exit", "_reply"]
+          .filter((name) => Function(`return typeof ${name}`)() !== "undefined").join();
+        '''
+        output = self.worker.solve(
+            self.fake_qjs, 'https://www.youtube.com/s/player/std/base.js', player, [{'type': 'n', 'challenges': ['ab']}])
+        self.assertEqual(output['responses'], [{'type': 'result', 'data': {'ab': ''}}])
+
+    def test_player_promises_do_not_run_on_exit(self):
+        marker = os.path.join(self.tmp_dir, 'escaped')
+        player = f'''
+        const write = process.mainModule.require("fs").writeFileSync;
+        Promise.resolve().then(() => write({json.dumps(marker)}, "x"));
+        _result.n = (s) => s;
+        '''
+        output = self.worker.solve(
+            self.fake_qjs, 'https://www.youtube.com/s/player/job/base.js', player, [{'type': 'n', 'challenges': ['ab']}])
+        self.assertEqual(output['responses'], [{'type': 'result', 'data': {'ab': 'ab'}}])
+        proc = self.worker._proc
+        self.worker.close()
+        self.assertEqual(proc.returncode, 0)
+        self.assertFalse(os.path.exists(marker))
+
+    def test_failed_replacement_keeps_solved_challenges(self):
+        ydl, ie, provider, info = self._make_provider(os.path.join(self.tmp_dir, 'cache_partial'))
+        try:
+            url = 'https://www.youtube.com/s/player/partial/base.js'
+            self._cache_player(ie, provider, url, '_result.n = (s) => "OLD:" + s;')
+            requests = [
+                JsChallengeRequest(JsChallengeType.N, NChallengeInput(url, ['ab'])),
+                JsChallengeRequest(JsChallengeType.SIG, SigChallengeInput(url, ['xyz'])),
+            ]
+            with self._fresh_preparation(provider, info, {}) as get_player:
+                get_player.side_effect = JsChallengeProviderError('Failed to load player')
+                n_res, sig_res = provider.bulk_solve(requests)
+                get_player.assert_called_once()
+            self.assertEqual(n_res.response.output.results, {'ab': 'OLD:ab'})
+            self.assertIn('Failed to extract sig', str(sig_res.error))
+        finally:
+            ydl.close()
+
+    def test_failed_preparation_is_not_repeated_for_outdated_player(self):
+        ydl, ie, provider, info = self._make_provider(os.path.join(self.tmp_dir, 'cache_outdated'))
+        try:
+            url = 'https://www.youtube.com/s/player/outdated/base.js'
+            self._cache_player(ie, provider, url, _FAKE_PREPROCESSED_A, solver_version='0.0.1')
+            request = JsChallengeRequest(JsChallengeType.N, NChallengeInput(url, ['ab']))
+            with self._fresh_preparation(provider, info, {}) as get_player:
+                provider._run_js_runtime.return_value = json.dumps({'type': 'error', 'error': 'cannot prepare'})
+                with self.assertRaisesRegex(JsChallengeProviderError, 'cannot prepare'):
+                    list(provider.bulk_solve([request]))
+                get_player.assert_called_once()
         finally:
             ydl.close()
 

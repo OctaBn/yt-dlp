@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 # Allow direct execution
+import copy
 import os
 import shutil
 import sys
@@ -15,6 +16,7 @@ from yt_dlp import YoutubeDL
 from yt_dlp.extractor import YoutubeIE
 from yt_dlp.extractor.youtube import _base as yt_base, _video as yt_video
 from yt_dlp.extractor.youtube._base import YoutubeBaseInfoExtractor
+from yt_dlp.utils import ExtractorError
 
 
 class TestYoutubeMisc(unittest.TestCase):
@@ -158,6 +160,80 @@ class TestYoutubeMisc(unittest.TestCase):
                 m3u8.assert_called_once()
         finally:
             ydl.close()
+
+    def _ask_clients(self, answers, clients=('visionos', 'tv_samsung'), stop='true'):
+        """Returns the clients that were asked, and the ones whose answers were used"""
+        asked = []
+
+        def respond(client, video_id, **kwargs):
+            asked.append(client)
+            answer = copy.deepcopy(answers[client])
+            if isinstance(answer, Exception):
+                raise answer
+            return {'videoDetails': {'videoId': video_id}, 'playabilityStatus': {'status': 'OK'}, **answer}
+
+        args = {'player_skip': ['configs']}
+        if stop:
+            args['stop_when_playable'] = [stop]
+        with YoutubeDL({'quiet': True, 'no_warnings': True, 'extractor_args': {'youtube': args}}) as ydl:
+            ie = ydl.get_info_extractor('Youtube')
+            ie._jsc_director = mock.Mock(providers={})
+            with mock.patch.object(ie, '_extract_player_response', side_effect=respond), \
+                    mock.patch.object(ie, '_extract_player_url', return_value=None), \
+                    mock.patch.object(ie, 'fetch_po_token', return_value=None):
+                prs, _ = ie._extract_player_responses(list(clients), 'BaW_jenozKc', None, 'web', {}, False)
+        return asked, [pr['streamingData'][yt_video.STREAMING_DATA_CLIENT_NAME] for pr in prs]
+
+    def test_stop_when_playable(self):
+        def formats(*kinds, **extra):
+            return {'streamingData': {'adaptiveFormats': [
+                {'mimeType': f'{kind}/mp4; codecs="x"', 'url': 'https://example.com/', **extra} for kind in kinds]}}
+
+        both = ['visionos', 'tv_samsung']
+        playable = formats('video', 'audio')
+
+        # The second client is only skipped when asked to
+        self.assertEqual(self._ask_clients({'visionos': playable, 'tv_samsung': playable}), (['visionos'], ['visionos']))
+        for stop in (None, 'false'):
+            self.assertEqual(self._ask_clients({'visionos': playable, 'tv_samsung': playable}, stop=stop), (both, both))
+
+        # Formats of clients that need the JS player may turn out to be unusable
+        self.assertEqual(
+            self._ask_clients({'visionos': playable, 'tv_samsung': playable}, clients=both[::-1]), (both[::-1], both[::-1]))
+        # The same goes for those that need a PO token
+        self.assertEqual(
+            self._ask_clients({'ios': playable, 'visionos': playable}, clients=['ios', 'visionos']),
+            (['ios', 'visionos'], ['ios', 'visionos']))
+
+        for name, answer in {
+            'nothing': {},
+            'no audio': formats('video'),
+            'no video': formats('audio'),
+            'drm': formats('video', 'audio', drmFamilies=['WIDEVINE']),
+            'otf': formats('video', 'audio', type='FORMAT_STREAM_TYPE_OTF'),
+            'no url': formats('video', 'audio', url=None),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self._ask_clients({'visionos': answer, 'tv_samsung': playable}), (both, both))
+
+        # A failed request, and an answer for a different video
+        self.assertEqual(
+            self._ask_clients({'visionos': ExtractorError('failed'), 'tv_samsung': playable}), (both, ['tv_samsung']))
+        self.assertEqual(
+            self._ask_clients({'visionos': {**playable, 'videoDetails': {'videoId': 'aaaaaaaaaaa'}}, 'tv_samsung': playable}),
+            (both, ['tv_samsung']))
+        # What the first client has is kept when the second one fails
+        self.assertEqual(
+            self._ask_clients({'visionos': formats('video'), 'tv_samsung': ExtractorError('failed')}), (both, ['visionos']))
+
+    def test_stop_when_playable_uses_all_clients_for_livestreams(self):
+        live = {
+            'videoDetails': {'videoId': 'BaW_jenozKc', 'isLive': True},
+            'streamingData': {'adaptiveFormats': [
+                {'mimeType': f'{kind}/mp4', 'url': 'https://example.com/'} for kind in ('video', 'audio')]},
+        }
+        asked, _ = self._ask_clients({'visionos': live, 'tv_samsung': live, 'android': live})
+        self.assertEqual(set(asked), {'visionos', 'tv_samsung', 'android'})
 
 
 if __name__ == '__main__':

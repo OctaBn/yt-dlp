@@ -3124,6 +3124,18 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
         if (pr_id := traverse_obj(pr, ('videoDetails', 'videoId'))) != video_id:
             return pr_id
 
+    def _is_ready_to_play(self, player_response, client):
+        """Whether both video and audio can be downloaded as they are, without solving challenges or a PO token"""
+        ytcfg = self._get_default_ytcfg(client)
+        if ytcfg.get('REQUIRE_JS_PLAYER') or ytcfg['GVS_PO_TOKEN_POLICY'][StreamingProtocol.HTTPS].required:
+            return False
+        kinds = {
+            (fmt.get('mimeType') or '').partition('/')[0]
+            for fmt in traverse_obj(player_response, ('streamingData', 'adaptiveFormats', ..., {dict}))
+            # Leave out what the HTTPS formats would skip
+            if fmt.get('url') and not fmt.get('drmFamilies') and fmt.get('type') != 'FORMAT_STREAM_TYPE_OTF'}
+        return kinds >= {'video', 'audio'}
+
     def _extract_player_responses(self, clients, video_id, webpage, webpage_client, webpage_ytcfg, is_premium_subscriber):
         initial_pr = None
         if webpage:
@@ -3159,6 +3171,7 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                         return
 
         is_jsc_enabled = any(p.is_available() for p in self._jsc_director.providers.values())
+        stop_when_playable = self._configuration_arg('stop_when_playable', ['false'])[0] == 'true'
         visitor_data = data_sync_id = None
         player_url_map = {}
         skipped_clients = {}
@@ -3264,13 +3277,19 @@ class YoutubeIE(YoutubeBaseInfoExtractor):
                 else:
                     prs.append(pr)
 
-            # Try to get live muxed m3u8 formats when possible
-            if traverse_obj(prs, (
+            is_live = traverse_obj(prs, (
                 ..., (
                     ('videoDetails', 'isLive'),
                     ('microformat', 'playerMicroformatRenderer', 'liveBroadcastDetails', 'isLiveNow'),
                 ), {bool}, any,
-            )):
+            ))
+
+            # Livestreams may need formats that only the other clients have
+            if stop_when_playable and not pr_id and not is_live and self._is_ready_to_play(pr, client):
+                break
+
+            # Try to get live muxed m3u8 formats when possible
+            if is_live:
                 if not self.is_authenticated:
                     append_client('android')
                 elif is_jsc_enabled:
